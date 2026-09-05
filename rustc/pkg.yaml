@@ -9,8 +9,9 @@ dependencies:
   # a cross build's dependencies at the build platform, so these come in as
   # native amd64. (llvm is the multi-target X86;AArch64 build, so its clang can
   # cross-compile to aarch64.)
-  - image: "{{ .TOOLS_IMAGE }}"
-  - image: "{{ .LLVM_IMAGE }}"
+  - image: "{{ .HOST_TOOLS_IMAGE }}"
+  # Multi-target LLVM (every backend, including RISCV) for the build platform.
+  - image: "{{ .stagex_prefix }}/core-llvm:{{ .stagex_version }}@sha256:{{ .stagex_llvm_sha256 }}"
   # Previous (N-1) source-built Rust/Cargo release, retaining the StageX-derived
   # bootstrap chain.
   - image: "{{ .BOOTSTRAP_RUST_IMAGE }}"
@@ -27,18 +28,18 @@ dependencies:
   # cross-linking, and the aarch64 LLVM to link the arm64-host rustc against
   # (llvm-config is represented by the native cross-target shim).
   - image: "{{ .TOOLCHAIN_IMAGE }}"
-    platform: linux/arm64
-    to: /sysroots/aarch64
+    platform: linux/riscv64
+    to: /sysroots/riscv64
   # arm64 tools merged into the sysroot too: cargo's openssl-sys links the target
   # openssl, so the aarch64 sysroot needs aarch64 libssl/libcrypto (+ headers).
   # curl/libz/libgit2/sqlite3 are vendored by cargo, so openssl is the one that
   # needs a real target lib rather than the amd64 /usr one.
   - image: "{{ .TOOLS_IMAGE }}"
-    platform: linux/arm64
-    to: /sysroots/aarch64
+    platform: linux/riscv64
+    to: /sysroots/riscv64
   - image: "{{ .LLVM_IMAGE }}"
-    platform: linux/arm64
-    to: /sysroots/aarch64-llvm
+    platform: linux/riscv64
+    to: /sysroots/riscv64-llvm
 steps:
   - sources:
       - url: https://static.rust-lang.org/dist/rustc-{{ .rust_version }}-src.tar.gz
@@ -59,24 +60,19 @@ steps:
         /bootstrap/usr/bin/cargo --version
         llvm-config --version
 
-        # Cross wrappers for the aarch64 host build (unused on amd64).
-        install -m0755 /pkg/aarch64-clang /usr/bin/aarch64-clang
-        install -m0755 /pkg/aarch64-clang++ /usr/bin/aarch64-clang++
-        install -m0755 /pkg/aarch64-llvm-config /usr/bin/aarch64-llvm-config
-        # Build platform llvm-config, routing aarch64 build scripts to the shim above.
-        install -m0755 /pkg/host-llvm-config /usr/bin/host-llvm-config
+        # The sysroot's libc.so is an absolute symlink to
+        # /usr/lib/ld-musl-riscv64.so.1, which does not resolve from the amd64
+        # build root, so `-lc` falls back to libc.a and links a second, static
+        # musl into every dynamic binary (two __init_libc runs, SIGSEGV before
+        # main). Re-point it inside the sysroot.
+        ln -sf ld-musl-riscv64.so.1 /sysroots/riscv64/usr/lib/libc.so
 
-        if [ "${ARCH}" = "aarch64" ]; then
-          # The arm64 toolchain's libc.so is an absolute symlink to
-          # /usr/lib/ld-musl-aarch64.so.1, which doesn't exist on this amd64
-          # build root. With the dangling symlink, lld's -lc silently falls back
-          # to libc.a, so every Rust-linked aarch64 binary embeds a second,
-          # static musl whose startup code resets the thread pointer and drops
-          # the static TLS of NEEDED libs (rustc crashes in librustc_driver).
-          # Point it at the loader inside the sysroot instead.
-          ln -sf ld-musl-aarch64.so.1 /sysroots/aarch64/usr/lib/libc.so
-          test -e /sysroots/aarch64/usr/lib/libc.so
-        fi
+        # Cross wrappers for the aarch64 host build (unused on amd64).
+        install -m0755 /pkg/riscv64-clang /usr/bin/riscv64-clang
+        install -m0755 /pkg/riscv64-clang++ /usr/bin/riscv64-clang++
+        install -m0755 /pkg/riscv64-llvm-config /usr/bin/riscv64-llvm-config
+        # Build platform llvm-config, routing riscv64 build scripts to the shim above.
+        install -m0755 /pkg/host-llvm-config /usr/bin/host-llvm-config
 
         sh /pkg/gen-bootstrap-toml.sh > rust/bootstrap.toml
         cat rust/bootstrap.toml
@@ -96,7 +92,7 @@ steps:
         # shadow the sysroot with incompatible amd64 libs).
         export OPENSSL_NO_VENDOR=1
         export X86_64_UNKNOWN_LINUX_MUSL_OPENSSL_DIR=/usr
-        export AARCH64_UNKNOWN_LINUX_MUSL_OPENSSL_DIR=/sysroots/aarch64/usr
+        export RISCV64GC_UNKNOWN_LINUX_MUSL_OPENSSL_DIR=/sysroots/riscv64/usr
 
         # Always stage2. For the aarch64 cross-host build this matters: the
         # aarch64 compiler must be built by the stage1 *x86_64* compiler (which
@@ -122,7 +118,7 @@ steps:
         # cross-built and can't run on the amd64 worker, so only exec it natively.
         python3 - <<PY
         import sys
-        want = b'\xb7\x00' if "$ARCH" == "aarch64" else b'\x3e\x00'
+        want = b'\xf3\x00' if "$ARCH" == "riscv64" else b'\x3e\x00'
         ok = True
         for name in ('rustc', 'cargo', 'clippy-driver', 'cargo-clippy', 'rustfmt', 'cargo-fmt'):
             data = open('/rootfs/usr/bin/' + name, 'rb').read(20)
@@ -137,7 +133,7 @@ steps:
           llvm-readelf -d "$f" | grep -q 'NEEDED.*\[libc\.so\]' || { echo "$f: not linked against libc.so"; exit 1; }
         done
       - |
-        if [ "${ARCH}" != "aarch64" ]; then
+        if [ "${ARCH}" != "riscv64" ]; then
           /rootfs/usr/bin/rustc -vV
           /rootfs/usr/bin/cargo --version
           printf 'fn main() { println!("llvm23 smoke ok"); }\n' > /tmp/smoke.rs

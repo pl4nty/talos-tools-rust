@@ -2,6 +2,10 @@
 #
 # Generated on 2026-12-08T19:20:05Z by kres 16df246.
 
+env:
+  USERNAME: ${{ github.repository_owner }}
+  PLATFORM: linux/riscv64
+
 concurrency:
   group: ${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
@@ -25,8 +29,9 @@ jobs:
       issues: read
       packages: write
       pull-requests: read
+      id-token: write
     runs-on:
-      group: pkgs
+      - ubuntu-latest
     if: (!startsWith(github.head_ref, 'renovate/') && !startsWith(github.head_ref,
       'dependabot/'))
     outputs:
@@ -62,12 +67,11 @@ jobs:
       - name: Unshallow
         run: |
           git fetch --prune --unshallow
+      - name: Set up Namespace CLI
+        uses: namespacelabs/nscloud-setup@v0
       - name: Set up Docker Buildx
         id: setup-buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # version: v4.4.1
-        with:
-          driver: remote
-          endpoint: tcp://buildkit-amd64.ci.svc.cluster.local:1234
+        uses: namespacelabs/nscloud-setup-buildx-action@v0
       - name: Build
         if: github.event_name == 'pull_request'
         run: |
